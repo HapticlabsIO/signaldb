@@ -1,0 +1,103 @@
+name: Publish to GitHub Packages
+
+# Inlined from HapticlabsIO/workflows' publish-to-github-packages.yml: this repository is
+# public, and public repositories cannot call reusable workflows from private ones.
+#
+# GitHub Packages only takes the organization's scope, so @signaldb/<name> is published as
+# @hapticlabsio/signaldb-<name>, at the workspace version (the one its tag carries). Apps install
+# it under its own name, "@signaldb/core": "npm:@hapticlabsio/signaldb-core@<version>", so that
+# the upstream @signaldb packages they use, which import @signaldb/core, get this one.
+
+on:
+  push:
+    branches: [main]
+    # The workflow's own path publishes the current version when it is added or changed.
+    paths: [package.json, .github/workflows/publish.yaml]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    # Serialise runs so two pushes in quick succession can't publish the same version twice.
+    concurrency:
+      group: publish-to-github-packages-${{ github.ref }}
+      cancel-in-progress: false
+
+    env:
+      PACKAGE_DIRECTORIES: packages/base/core packages/history/history
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@hapticlabsio'
+
+      - name: Determine the packages whose version is not published yet
+        id: pending
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r '.version // empty' package.json)
+          if [ -z "$version" ]; then
+            echo "No version found in package.json" >&2
+            exit 1
+          fi
+
+          directories=()
+          for directory in $PACKAGE_DIRECTORIES; do
+            name="@hapticlabsio/signaldb-$(basename "$directory")"
+            # npm answers E404 both for an unknown package and for an unknown version of a known one.
+            if output=$(npm view "${name}@${version}" version 2>&1); then
+              echo "${name}@${version} is already published"
+            elif grep -q E404 <<< "$output"; then
+              echo "${name}@${version} is new - publishing"
+              directories+=("$directory")
+            else
+              echo "$output" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "version=$version"
+            echo "directories=${directories[*]}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.pending.outputs.directories != ''
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+
+      - name: Publish
+        if: steps.pending.outputs.directories != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pending.outputs.version }}
+          DIRECTORIES: ${{ steps.pending.outputs.directories }}
+        run: |
+          for directory in $DIRECTORIES; do
+            # The peer range follows the version too: apps provide @signaldb/core at this one.
+            jq \
+              --arg name "@hapticlabsio/signaldb-$(basename "$directory")" \
+              --arg version "$VERSION" \
+              --arg directory "$directory" \
+              '.name = $name
+              | .version = $version
+              | .repository = {type: "git", url: "git+https://github.com/HapticlabsIO/signaldb.git", directory: $directory}
+              | if .peerDependencies["@signaldb/core"] then .peerDependencies["@signaldb/core"] = "^" + $version else . end' \
+              "$directory/package.json" > "$RUNNER_TEMP/package.json"
+            mv "$RUNNER_TEMP/package.json" "$directory/package.json"
+            (cd "$directory" && npm publish --registry https://npm.pkg.github.com)
+          done
